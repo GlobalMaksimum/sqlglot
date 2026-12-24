@@ -17,6 +17,7 @@ class TestParser(unittest.TestCase):
         self.assertIsInstance(parse_one("(1)", into=exp.Tuple), exp.Tuple)
         self.assertIsInstance(parse_one("(1,)", into=exp.Tuple), exp.Tuple)
         self.assertIsInstance(parse_one("(x=1)", into=exp.Tuple), exp.Tuple)
+        self.assertIsInstance(parse_one("((SELECT 42), 1)", into=exp.Tuple), exp.Tuple)
 
         self.assertIsInstance(parse_one("select * from t", into=exp.Select), exp.Select)
         self.assertIsInstance(parse_one("select * from t limit 5", into=exp.Select), exp.Select)
@@ -108,6 +109,108 @@ class TestParser(unittest.TestCase):
         self.assertIsInstance(cast.this, exp.Column)
         self.assertEqual(cast.this.name, "current_user")
 
+    def test_text_match_excludes_delimited_tokens(self):
+        # Tokens whose delimiters are stripped during tokenization (quoted identifiers,
+        # heredoc/national strings, etc.) must not be matched as keywords by text.
+        # Base-dialect roundtrip cases live in identity.sql; these are the dialect-specific
+        # and non-roundtripping ones
+        for dialect, sql, expected in [
+            ("postgres", "SELECT TRIM($$leading$$)", "SELECT TRIM('leading')"),
+            ("tsql", "SELECT TRIM(N'both')", "SELECT TRIM(N'both')"),
+            ("postgres", 'SELECT TRIM("leading" FROM x)', 'SELECT TRIM("leading" FROM x)'),
+            ("mysql", "INSERT `local` (a) VALUES (1)", "INSERT INTO `local` (a) VALUES (1)"),
+            (
+                "mysql",
+                "INSERT `directory` (a) VALUES (1)",
+                "INSERT INTO `directory` (a) VALUES (1)",
+            ),
+            ("mysql", "SELECT `high_priority` FROM t", "SELECT `high_priority` FROM t"),
+            ("postgres", 'SELECT * INTO "unlogged" FROM t', 'SELECT * INTO "unlogged" FROM t'),
+            (
+                "oracle",
+                'SELECT XMLELEMENT("name", x) FROM t',
+                'SELECT XMLELEMENT(NAME "name", x) FROM t',
+            ),
+            (
+                "postgres",
+                'SELECT c::INT "unsigned" FROM t',
+                'SELECT CAST(c AS INT) AS "unsigned" FROM t',
+            ),
+            (
+                "oracle",
+                "SELECT INTERVAL '1' DAY \"to\" FROM t",
+                "SELECT INTERVAL '1' DAY AS \"to\" FROM t",
+            ),
+            (
+                "clickhouse",
+                "CREATE TABLE t (j JSON(`skip` String))",
+                'CREATE TABLE t (j JSON("skip" String))',
+            ),
+            (
+                "clickhouse",
+                'ALTER TABLE t DROP PARTITION "id"',
+                'ALTER TABLE t DROP PARTITION "id"',
+            ),
+            ("databricks", "DECLARE `var` INT", "DECLARE `var` INT"),
+            (
+                "redshift",
+                'ALTER TABLE t ALTER "sortkey" TYPE INT',
+                'ALTER TABLE t ALTER COLUMN "sortkey" TYPE INTEGER',
+            ),
+            (
+                "duckdb",
+                'ALTER TABLE t ADD "columns" INT',
+                'ALTER TABLE t ADD COLUMN "columns" INT',
+            ),
+            (
+                "postgres",
+                'ALTER TABLE "only" ADD COLUMN x INT',
+                'ALTER TABLE "only" ADD COLUMN x INT',
+            ),
+            ("duckdb", 'SELECT MAX("lambda") FROM t', 'SELECT MAX("lambda") FROM t'),
+            ("duckdb", 'CREATE MACRO m() AS "return"', 'CREATE MACRO m() AS "return"'),
+            ("mysql", "ALTER TABLE t RENAME `index`", "ALTER TABLE t RENAME `index`"),
+            (
+                "mysql",
+                "CREATE TABLE t (x TEXT, FULLTEXT `index` (x))",
+                "CREATE TABLE t (x TEXT, FULLTEXT INDEX `index` (x))",
+            ),
+            ("mysql", "SHOW CREATE TABLE `json`", "SHOW CREATE TABLE `json`"),
+            (
+                "snowflake",
+                'WITH "identifier" (c) AS (SELECT 1) SELECT c FROM "identifier"',
+                'WITH "identifier"(c) AS (SELECT 1) SELECT c FROM "identifier"',
+            ),
+            (
+                "snowflake",
+                'SELECT * FROM t AS "identifier"(a, b)',
+                'SELECT * FROM t AS "identifier"(a, b)',
+            ),
+            (
+                "bigquery",
+                "SELECT ML.PREDICT(MODEL m, `table`)",
+                "SELECT ML.PREDICT(MODEL m, TABLE `table`)",
+            ),
+            (
+                "spark",
+                "ALTER TABLE t CHANGE COLUMN a `type` INT",
+                "ALTER TABLE t RENAME COLUMN a TO `type`",
+            ),
+            (
+                "exasol",
+                "SELECT JSON_EXTRACT(x, '$.a') \"emits\" FROM t",
+                "SELECT JSON_EXTRACT(x, '$.a') AS \"emits\" FROM t",
+            ),
+            ("trino", "SELECT U&'abc' \"uescape\"", "SELECT U&'abc' AS \"uescape\""),
+            (
+                "snowflake",
+                'SELECT * FROM t MATCH_RECOGNIZE(MEASURES "final" AS f PATTERN (a) DEFINE a AS TRUE)',
+                'SELECT * FROM t MATCH_RECOGNIZE ( MEASURES "final" AS f PATTERN (a) DEFINE a AS TRUE)',
+            ),
+        ]:
+            with self.subTest(f"{dialect}: {sql}"):
+                self.assertEqual(parse_one(sql, dialect=dialect).sql(dialect), expected)
+
     def test_tuple(self):
         parse_one("(a,)").assert_is(exp.Tuple)
 
@@ -168,6 +271,32 @@ class TestParser(unittest.TestCase):
         self.assertIsNone(expr.args.get("limit"))
         self.assertEqual(expr.sql(dialect="clickhouse"), single_union)
 
+    def test_mod_precedence(self):
+        expression = parse_one("SELECT 10 % 3 / 2").expressions[0]
+
+        self.assertIsInstance(expression, exp.Div)
+        self.assertIsInstance(expression.this, exp.Mod)
+        self.assertEqual(expression.this.this.sql(), "10")
+        self.assertEqual(expression.this.expression.sql(), "3")
+        self.assertEqual(expression.expression.sql(), "2")
+
+    def test_limit_percent_parses_without_modulo(self):
+        expression = parse_one("SELECT * FROM range(1000) LIMIT 1 / 10% OFFSET 5")
+        limit = expression.args["limit"]
+
+        self.assertIsNotNone(limit)
+        self.assertEqual(limit.expression.sql(), "1 / 10")
+        self.assertEqual(expression.args["offset"].expression.sql(), "5")
+        self.assertTrue(limit.args["limit_options"].args["percent"])
+
+    def test_tablesample_percent_parses_without_modulo(self):
+        table = parse_one("SELECT * FROM tbl TABLESAMPLE RESERVOIR (20%)").find(exp.Table)
+        sample = table.args["sample"]
+
+        self.assertIsNotNone(sample)
+        self.assertEqual(sample.args["percent"].sql(), "20")
+        self.assertIsNone(sample.args["size"])
+
     def test_select(self):
         self.assertIsNotNone(parse_one("select 1 natural"))
         self.assertIsNotNone(parse_one("select * from (select 1) x order by x.y").args["order"])
@@ -192,6 +321,17 @@ class TestParser(unittest.TestCase):
             self.assertEqual(expressions[2].sql(), "SELECT 1")
 
         assert "'ADD JAR s3://a'" in cm.output[0]
+
+    def test_grant_revoke_without_privileges(self):
+        for sql in (
+            "GRANT ON TABLE tbl TO bob",
+            "REVOKE ON TABLE tbl FROM bob",
+            "GRANT , SELECT ON TABLE tbl TO bob",
+            "GRANT SELECT, ON TABLE tbl TO bob",
+            "GRANT SELECT,,UPDATE ON TABLE tbl TO bob",
+        ):
+            with self.subTest(sql=sql), self.assertRaisesRegex(ParseError, "Expected privilege"):
+                parse_one(sql)
 
     def test_lambda_struct(self):
         expression = parse_one("FILTER(a.b, x -> x.id = id)")
@@ -309,6 +449,13 @@ class TestParser(unittest.TestCase):
         with self.assertRaises(ParseError):
             parse_one("SELECT A[:")
 
+        # Truncated input must produce a ParseError, not an AttributeError
+        with self.assertRaises(ParseError):
+            parse_one("SELECT * FROM t MATCH_RECOGNIZE(AFTER MATCH SKIP TO FIRST", read="snowflake")
+
+        with self.assertRaises(ParseError):
+            parse_one("SELECT * FROM t MATCH_RECOGNIZE(AFTER MATCH SKIP TO LAST", read="snowflake")
+
         self.assertEqual(parse_one("as as", error_level=ErrorLevel.IGNORE).sql(), "AS as")
 
     def test_space(self):
@@ -421,6 +568,21 @@ class TestParser(unittest.TestCase):
         self.assertEqual(expression.comments, ["comment2"])
         self.assertEqual(expression.this.comments, ["comment3"])
         self.assertEqual(expression.args.get("with_").comments, ["comment1.1", "comment1.2"])
+
+    def test_update_assignment(self):
+        for sql in (
+            "UPDATE t SET a = t.b = t.c OR t.d AND t.e",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = t.b = t.c OR t.d AND t.e",
+            "INSERT INTO t (id) VALUES (1) ON CONFLICT(id) DO UPDATE SET a = t.b = t.c OR t.d AND t.e",
+            "INSERT INTO t (id) VALUES (1) ON DUPLICATE KEY UPDATE a = t.b = t.c OR t.d AND t.e",
+        ):
+            with self.subTest(sql=sql):
+                update = parse_one(sql).find(exp.Update, exp.OnConflict)
+                self.assertIsNotNone(update)
+                assignment = update.expressions[0]
+                self.assertIsInstance(assignment, exp.EQ)
+                self.assertEqual(assignment.this, exp.column("a"))
+                self.assertEqual(assignment.expression, parse_one("t.b = t.c OR t.d AND t.e"))
 
     def test_comments_update(self):
         expression = parse_one(
@@ -853,11 +1015,13 @@ class TestParser(unittest.TestCase):
                 self.assertEqual(
                     ast,
                     exp.Drop(
-                        this=exp.Table(
-                            this=None,
-                            db=exp.Identifier(this="schema", quoted=False),
-                            catalog=exp.Identifier(this="catalog", quoted=False),
-                        ),
+                        tables=[
+                            exp.Table(
+                                this=None,
+                                db=exp.Identifier(this="schema", quoted=False),
+                                catalog=exp.Identifier(this="catalog", quoted=False),
+                            )
+                        ],
                         kind="SCHEMA",
                     ),
                 )
@@ -870,11 +1034,13 @@ class TestParser(unittest.TestCase):
                 self.assertEqual(
                     ast,
                     exp.Drop(
-                        this=exp.Table(
-                            this=None,
-                            db=exp.Identifier(this="schema", quoted=False),
-                            catalog=exp.Identifier(this="catalog", quoted=False),
-                        ),
+                        tables=[
+                            exp.Table(
+                                this=None,
+                                db=exp.Identifier(this="schema", quoted=False),
+                                catalog=exp.Identifier(this="catalog", quoted=False),
+                            )
+                        ],
                         kind="SCHEMA",
                         exists=True,
                     ),
@@ -888,10 +1054,12 @@ class TestParser(unittest.TestCase):
                 self.assertEqual(
                     ast,
                     exp.Drop(
-                        this=exp.Table(
-                            this=None,
-                            db=exp.Identifier(this="myschema", quoted=False),
-                        ),
+                        tables=[
+                            exp.Table(
+                                this=None,
+                                db=exp.Identifier(this="myschema", quoted=False),
+                            )
+                        ],
                         kind="SCHEMA",
                         exists=True,
                     ),
@@ -947,6 +1115,12 @@ class TestParser(unittest.TestCase):
             for sql in sqls:
                 with self.subTest(f"Testing query '{sql}' for dialect {dialect}"):
                     self.assertEqual(parse_one(sql, dialect=dialect).sql(dialect=dialect), sql)
+
+    def test_alter_mixed_actions(self):
+        with self.assertLogs(parser_logger):
+            alter = parse_one("ALTER TABLE t ADD COLUMN a INT, DROP COLUMN b")
+
+        self.assertIsInstance(alter, exp.Command)
 
     def test_distinct_from(self):
         self.assertIsInstance(parse_one("a IS DISTINCT FROM b OR c IS DISTINCT FROM d"), exp.Or)
@@ -1073,6 +1247,25 @@ class TestParser(unittest.TestCase):
         self.assertEqual(
             parse_one(sql, error_level=ErrorLevel.IGNORE).sql(),
             "SELECT * FROM a WHERE c = 'false'",
+        )
+
+        with self.assertRaises(ParseError) as ctx:
+            parse_one(
+                "SELECT id FROM t START WITH a = 1 CONNECT BY PRIOR id = pid START WITH b = 2 CONNECT BY PRIOR id = pid"
+            )
+
+        self.assertIn("Found multiple 'START WITH' clauses. Line 1, Col: 65.", str(ctx.exception))
+
+        sql = "SELECT a FROM x OFFSET 1 LIMIT 2, 3"
+
+        with self.assertRaises(ParseError) as ctx:
+            parse_one(sql)
+
+        self.assertIn("Found multiple 'OFFSET' clauses. Line 1, Col: 30.", str(ctx.exception))
+
+        self.assertEqual(
+            parse_one(sql, error_level=ErrorLevel.IGNORE).sql(),
+            "SELECT a FROM x LIMIT 3 OFFSET 2",
         )
 
     def test_window_clause_without_from(self):

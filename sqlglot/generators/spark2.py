@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import typing as t
 
 from sqlglot import exp, transforms
 from sqlglot.dialects.dialect import (
     bracket_to_element_at_sql,
     is_parse_json,
     rename_func,
-    unit_to_str,
+    timestamptrunc_sql,
+    weekstart_unit_to_str,
 )
 from sqlglot.generators.hive import HIVE_DATE_FORMAT, HiveGenerator, HIVE_TS_OR_DS_EXPRESSIONS
 from sqlglot.transforms import (
@@ -15,6 +17,27 @@ from sqlglot.transforms import (
     ctas_with_tmp_tables_to_create_tmp_view,
     move_schema_columns_to_partitioned_by,
 )
+
+
+def _json_format_sql(self: Spark2Generator, expression: exp.JSONFormat) -> str:
+    this = expression.this
+
+    if is_parse_json(this):
+        if this.this.is_string:
+            # Since FROM_JSON requires a nested type, we always wrap the json string with
+            # an array to ensure that "naked" strings like "'a'" will be handled correctly
+            wrapped_json = exp.Literal.string(f"[{this.this.name}]")
+
+            from_json = self.func(
+                "FROM_JSON", wrapped_json, self.func("SCHEMA_OF_JSON", wrapped_json)
+            )
+            to_json = self.func("TO_JSON", from_json)
+
+            # This strips the [, ] delimiters of the dummy array printed by TO_JSON
+            return self.func("REGEXP_EXTRACT", to_json, "'^.(.*).$'", "1")
+        return self.sql(this)
+
+    return self.func("TO_JSON", this, expression.args.get("options"))
 
 
 def _map_sql(self: Spark2Generator, expression: exp.Map) -> str:
@@ -77,25 +100,6 @@ def _unalias_pivot(expression: exp.Expr) -> exp.Expr:
     return expression
 
 
-def _unqualify_pivot_columns(expression: exp.Expr) -> exp.Expr:
-    """
-    Spark doesn't allow the column referenced in the PIVOT's field to be qualified,
-    so we need to unqualify it.
-
-    Example:
-        >>> from sqlglot import parse_one
-        >>> expr = parse_one("SELECT * FROM tbl PIVOT (SUM(tbl.sales) FOR tbl.quarter IN ('Q1', 'Q2'))")
-        >>> print(_unqualify_pivot_columns(expr).sql(dialect="spark"))
-        SELECT * FROM tbl PIVOT(SUM(tbl.sales) FOR quarter IN ('Q1', 'Q2'))
-    """
-    if isinstance(expression, exp.Pivot):
-        expression.set(
-            "fields", [transforms.unqualify_columns(field) for field in expression.fields]
-        )
-
-    return expression
-
-
 def temporary_storage_provider(expression: exp.Expr) -> exp.Expr:
     # spark2, spark, Databricks require a storage provider for temporary tables
     provider = exp.FileFormatProperty(this=exp.Literal.string("parquet"))
@@ -108,6 +112,7 @@ class Spark2Generator(HiveGenerator):
     NVL2_SUPPORTED = True
     CAN_IMPLEMENT_ARRAY_ANY = True
     ALTER_SET_TYPE = "TYPE"
+    PARSE_JSON_NAME: str | None = None
 
     PROPERTIES_LOCATION = {
         **HiveGenerator.PROPERTIES_LOCATION,
@@ -117,7 +122,7 @@ class Spark2Generator(HiveGenerator):
         exp.CollateProperty: exp.Properties.Location.UNSUPPORTED,
     }
 
-    TS_OR_DS_EXPRESSIONS = (
+    TS_OR_DS_EXPRESSIONS: t.ClassVar = (
         *HIVE_TS_OR_DS_EXPRESSIONS,
         exp.DayOfMonth,
         exp.DayOfWeek,
@@ -150,7 +155,9 @@ class Spark2Generator(HiveGenerator):
                 ]
             ),
             exp.DateFromParts: rename_func("MAKE_DATE"),
-            exp.DateTrunc: lambda self, e: self.func("TRUNC", e.this, unit_to_str(e)),
+            exp.DateTrunc: lambda self, e: self.func(
+                "TRUNC", e.this, weekstart_unit_to_str(self, e)
+            ),
             exp.DayOfMonth: rename_func("DAYOFMONTH"),
             exp.DayOfWeek: rename_func("DAYOFWEEK"),
             # (DAY_OF_WEEK(datetime) % 7) + 1 is equivalent to DAYOFWEEK_ISO(datetime)
@@ -161,10 +168,11 @@ class Spark2Generator(HiveGenerator):
             exp.FromTimeZone: lambda self, e: self.func(
                 "TO_UTC_TIMESTAMP", e.this, e.args.get("zone")
             ),
+            exp.JSONFormat: _json_format_sql,
             exp.LogicalAnd: rename_func("BOOL_AND"),
             exp.LogicalOr: rename_func("BOOL_OR"),
             exp.Map: _map_sql,
-            exp.Pivot: transforms.preprocess([_unqualify_pivot_columns]),
+            exp.Pivot: transforms.preprocess([transforms.unqualify_pivot_fields]),
             exp.Reduce: rename_func("AGGREGATE"),
             exp.RegexpReplace: lambda self, e: self.func(
                 "REGEXP_REPLACE",
@@ -186,7 +194,7 @@ class Spark2Generator(HiveGenerator):
             ),
             exp.StrToDate: _str_to_date,
             exp.StrToTime: lambda self, e: self.func("TO_TIMESTAMP", e.this, self.format_time(e)),
-            exp.TimestampTrunc: lambda self, e: self.func("DATE_TRUNC", unit_to_str(e), e.this),
+            exp.TimestampTrunc: timestamptrunc_sql(),
             exp.UnixToTime: _unix_to_time_sql,
             exp.VariancePop: rename_func("VAR_POP"),
             exp.WeekOfYear: rename_func("WEEKOFYEAR"),
@@ -212,6 +220,16 @@ class Spark2Generator(HiveGenerator):
 
     def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
         arg = expression.this
+        if (
+            isinstance(arg, exp.Literal)
+            and arg.is_number
+            and expression.to.is_type(exp.DType.DECIMAL)
+            and len(expression.to.expressions) == 2
+            and isinstance(expression.to.expressions[1].this, exp.Neg)
+        ):
+            # Spark 2 supports negative scales in literals, but not in DECIMAL type syntax.
+            return f"{self.sql(arg)}BD"
+
         is_json_extract = isinstance(
             arg, (exp.JSONExtract, exp.JSONExtractScalar)
         ) and not arg.args.get("variant_extract")
@@ -233,6 +251,9 @@ class Spark2Generator(HiveGenerator):
         return f"USING {expression.name.upper()}"
 
     def altercolumn_sql(self, expression: exp.AlterColumn) -> str:
+        if expression.args.get("exists"):
+            self.unsupported("ALTER COLUMN IF EXISTS is not supported by this dialect")
+
         this = self.sql(expression, "this")
         new_name = self.sql(expression, "rename_to") or this
         comment = self.sql(expression, "comment")

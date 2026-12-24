@@ -11,6 +11,10 @@ from sqlglot.typing.postgres import EXPRESSION_METADATA
 class Postgres(Dialect):
     EXPRESSION_METADATA = EXPRESSION_METADATA.copy()
     INDEX_OFFSET = 1
+    ASCII_ONLY_NORMALIZATION = True
+    # Normalizing `x IS NOT NULL` to `NOT x IS NULL` is unsafe due to row values,
+    # e.g. `ROW(1, NULL) IS NOT NULL` is false whereas `NOT ROW(1, NULL) IS NULL` is true
+    NORMALIZE_NOT_NULL = False
     TYPED_DIVISION = True
     CONCAT_COALESCE = True
     CONCAT_WS_COALESCE = True
@@ -51,25 +55,42 @@ class Postgres(Dialect):
         "TMDy": "%a",
         "TMMon": "%b",  # Sep
         "TMMonth": "%B",  # September
+        "day": "%Aenlower",  # tuesday
+        "dy": "%aenlower",  # tue
         "TZ": "%Z",  # uppercase timezone name
         "US": "%f",  # zero padded microsecond
         "ww": "%U",  # 1-based week of year
         "WW": "%U",  # 1-based week of year
         "yy": "%y",  # 15
         "YY": "%y",  # 15
+        "yyy": "%Ythree",  # 015
+        "YYY": "%Ythree",  # 015
         "yyyy": "%Y",  # 2015
         "YYYY": "%Y",  # 2015
     }
 
+    UNESCAPED_SEQUENCES = {"\\a": "a"}
+
     class Tokenizer(tokens.Tokenizer):
+        NUMERIC_ESCAPES = {
+            "x": (16, 1, 2, 0xFF),
+            "u": (16, 4, 4, 0xFFFF),
+            "U": (16, 8, 8, 0x10FFFF),
+            "0": (8, 1, 3, 0o777),
+        }
+        NUMERIC_ESCAPES_ARE_BYTES = True
+        DROP_UNKNOWN_ESCAPES = True
         BIT_STRINGS = [("b'", "'"), ("B'", "'")]
         HEX_STRINGS = [("x'", "'"), ("X'", "'")]
         BYTE_STRINGS = [("e'", "'"), ("E'", "'")]
+        UNICODE_STRINGS = [("U&'", "'"), ("u&'", "'")]
         BYTE_STRING_ESCAPES = ["'", "\\"]
         HEREDOC_STRINGS = ["$"]
 
         HEREDOC_TAG_IS_IDENTIFIER = True
         HEREDOC_STRING_ALTERNATIVE = TokenType.PARAMETER
+
+        COMMANDS = {*tokens.Tokenizer.COMMANDS, TokenType.LOCK}
 
         KEYWORDS = {
             **tokens.Tokenizer.KEYWORDS,
@@ -83,6 +104,7 @@ class Postgres(Dialect):
             "#-": TokenType.HASH_DASH,
             "|/": TokenType.PIPE_SLASH,
             "||/": TokenType.DPIPE_SLASH,
+            "^@": TokenType.CARET_AT,
             "BEGIN": TokenType.BEGIN,
             "BIGSERIAL": TokenType.BIGSERIAL,
             "CSTRING": TokenType.PSEUDO_TYPE,

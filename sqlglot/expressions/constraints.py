@@ -41,6 +41,10 @@ class ZeroFillColumnConstraint(ColumnConstraint):
     arg_types = {}
 
 
+class BinaryColumnConstraint(ColumnConstraint):
+    arg_types = {}
+
+
 class PeriodForSystemTimeConstraint(Expression, ColumnConstraintKind):
     arg_types = {"this": True, "expression": True}
 
@@ -218,6 +222,11 @@ class ColumnPrefix(Expression):
 
 class PrimaryKey(Expression):
     arg_types = {"this": False, "expressions": True, "options": False, "include": False}
+
+
+# https://docs.databricks.com/aws/en/sql/language-manual/sql-ref-syntax-ddl-create-table-constraint
+class TimeseriesKey(Expression):
+    pass
 
 
 class IndexParameters(Expression):

@@ -16,7 +16,19 @@ class Spark(Spark2):
     ARRAY_FUNCS_PROPAGATES_NULLS = True
     EXPRESSION_METADATA = EXPRESSION_METADATA.copy()
 
+    # Spark 3+ parses MM/dd/HH/hh/mm/ss strictly, unlike Spark 2 (SimpleDateFormat)
+    TIME_MAPPING = {
+        **Spark2.TIME_MAPPING,
+        "MM": "%mstrict",
+        "dd": "%dstrict",
+        "HH": "%Hstrict",
+        "hh": "%Istrict",
+        "mm": "%Mstrict",
+        "ss": "%Sstrict",
+    }
+
     class Tokenizer(Spark2.Tokenizer):
+        NUMERIC_ESCAPES = {"u": (16, 4, 4, 0xFFFF), "U": (16, 8, 8, 0x10FFFF), "0": (8, 3, 3, 0x7F)}
         STRING_ESCAPES_ALLOWED_IN_RAW_STRINGS = False
 
         RAW_STRINGS = [

@@ -17,10 +17,11 @@ from sqlglot.dialects.duckdb import WS_CONTROL_CHARS_TO_DUCK
 from sqlglot.generator import logger as generator_logger
 from sqlglot.parser import logger as parser_logger
 from sqlglot.parsers.snowflake import SnowflakeParser
+from tests.helpers import is_compiled
 from collections.abc import Iterable
 import sqlglot.parsers.base as _base_module
 
-_PARSER_IS_COMPILED = getattr(_base_module, "__file__", "").endswith(".so")
+_PARSER_IS_COMPILED = is_compiled(_base_module)
 
 
 class Validator(unittest.TestCase):
@@ -63,6 +64,12 @@ class Validator(unittest.TestCase):
         self.assertEqual(
             write_sql or sql, expression.sql(dialect=self.dialect, pretty=pretty, identify=identify)
         )
+        return expression
+
+    def validate_transpile(self, sql, write_sql, write_dialect=None):
+        """Validate that `sql`, parsed with self.dialect, generates `write_sql` in `write_dialect`."""
+        expression = self.parse_one(sql)
+        self.assertEqual(write_sql, expression.sql(dialect=write_dialect))
         return expression
 
     def validate_all(self, sql, read=None, write=None, pretty=False, identify=False):
@@ -111,6 +118,20 @@ class Validator(unittest.TestCase):
 
 class TestDialect(Validator):
     maxDiff = None
+
+    def test_preserve_original_names(self):
+        expression = exp.select(
+            parse_one("abs(1)", read="clickhouse"),
+            parse_one("abs(2)", read="bigquery"),
+            parse_one("abs(3)", read="drill"),
+        )
+        for dialect, sql in (
+            ("clickhouse", "SELECT abs(1), ABS(2), ABS(3)"),
+            ("bigquery", "SELECT ABS(1), abs(2), ABS(3)"),
+            ("drill", "SELECT ABS(1), ABS(2), abs(3)"),
+        ):
+            with self.subTest(dialect=dialect):
+                self.assertEqual(expression.sql(dialect), sql)
 
     def test_enum(self):
         dialect_by_key = Dialect.classes
@@ -222,6 +243,60 @@ class TestDialect(Validator):
 
         self.assertTrue(ddb_v1.version == ddb_v1_2.version)
         self.assertTrue(ddb_latest.version == Dialect.get_or_raise("duckdb").version)
+
+    def test_decimal_literals(self):
+        for dialect in ("hive", "spark2", "spark", "databricks"):
+            for literal, hive_type, spark_type in (
+                ("10.50", "DECIMAL(3, 1)", "DECIMAL(4, 2)"),
+                ("0", "DECIMAL(1, 0)", "DECIMAL(1, 0)"),
+                ("0.00", "DECIMAL(1, 0)", "DECIMAL(2, 2)"),
+                ("0.01", "DECIMAL(2, 2)", "DECIMAL(2, 2)"),
+                ("0001.50", "DECIMAL(2, 1)", "DECIMAL(3, 2)"),
+                ("1E-18", "DECIMAL(18, 18)", "DECIMAL(18, 18)"),
+                ("1.234567890123456789E2", "DECIMAL(19, 16)", "DECIMAL(19, 16)"),
+                ("12345678901234567890.123456789012345678", "DECIMAL(38, 18)", "DECIMAL(38, 18)"),
+                ("12345678901234567890.123456789012345670", "DECIMAL(37, 17)", "DECIMAL(38, 18)"),
+            ):
+                data_type = hive_type if dialect == "hive" else spark_type
+                for sign in ("", "-", "+"):
+                    with self.subTest(dialect=dialect, literal=literal, sign=sign):
+                        prefix = "-" if sign == "-" else ""
+                        self.assertEqual(
+                            parse_one(f"{sign}{literal}bd", read=dialect).sql(dialect),
+                            f"{prefix}CAST('{literal}' AS {data_type})",
+                        )
+
+            if dialect != "spark2":
+                for literal, precision in (("1E3", 4), ("0E3", 1 if dialect == "hive" else 4)):
+                    with self.subTest(dialect=dialect, literal=literal):
+                        self.assertEqual(
+                            parse_one(f"{literal}BD", read=dialect).sql(dialect),
+                            f"CAST('{literal}' AS DECIMAL({precision}, 0))",
+                        )
+
+            data_type = "DECIMAL(3, 1)" if dialect == "hive" else "DECIMAL(4, 2)"
+            for sql, expected in (
+                ("CAST(10.50 AS DECIMAL)", "CAST(10.50 AS DECIMAL)"),
+                ("10.50::DECIMAL", "CAST(10.50 AS DECIMAL)"),
+                ("CAST(10.50BD AS DECIMAL)", f"CAST(CAST('10.50' AS {data_type}) AS DECIMAL)"),
+            ):
+                with self.subTest(dialect=dialect, sql=sql):
+                    self.assertEqual(parse_one(sql, read=dialect).sql(dialect), expected)
+
+    def test_spark2_negative_scale_decimal_literals(self):
+        for literal, precision, scale in (
+            ("1E3", 1, -3),
+            ("0E3", 1, -3),
+            ("1.20E3", 3, -1),
+            ("1E38", 1, -38),
+        ):
+            with self.subTest(literal=literal):
+                expression = parse_one(f"{literal}BD", read="spark2")
+                self.assertEqual(expression.sql("spark2"), f"{literal}BD")
+                self.assertEqual(
+                    [parameter.this.to_py() for parameter in expression.to.expressions],
+                    [precision, scale],
+                )
 
     def test_cast(self):
         self.validate_all(
@@ -759,11 +834,11 @@ class TestDialect(Validator):
             write={
                 "mysql": "STR_TO_DATE(x, '%Y-%m-%dT%T')",
                 "duckdb": "STRPTIME(x, '%Y-%m-%dT%H:%M:%S')",
-                "hive": "CAST(FROM_UNIXTIME(UNIX_TIMESTAMP(x, 'yyyy-MM-ddTHH:mm:ss')) AS TIMESTAMP)",
+                "hive": "CAST(FROM_UNIXTIME(UNIX_TIMESTAMP(x, 'yyyy-M-dTH:m:s')) AS TIMESTAMP)",
                 "presto": "DATE_PARSE(x, '%Y-%m-%dT%T')",
                 "drill": "TO_TIMESTAMP(x, 'yyyy-MM-dd''T''HH:mm:ss')",
                 "redshift": "TO_TIMESTAMP(x, 'YYYY-MM-DDTHH24:MI:SS')",
-                "spark": "TO_TIMESTAMP(x, 'yyyy-MM-ddTHH:mm:ss')",
+                "spark": "TO_TIMESTAMP(x, 'yyyy-M-dTH:m:s')",
             },
         )
         self.validate_all(
@@ -776,7 +851,7 @@ class TestDialect(Validator):
                 "postgres": "TO_TIMESTAMP('2020-01-01', 'YYYY-MM-DD')",
                 "presto": "DATE_PARSE('2020-01-01', '%Y-%m-%d')",
                 "redshift": "TO_TIMESTAMP('2020-01-01', 'YYYY-MM-DD')",
-                "spark": "TO_TIMESTAMP('2020-01-01', 'yyyy-MM-dd')",
+                "spark": "TO_TIMESTAMP('2020-01-01', 'yyyy-M-d')",
             },
         )
         self.validate_all(
@@ -797,7 +872,7 @@ class TestDialect(Validator):
             "STR_TO_UNIX('2020-01-01', '%Y-%m-%d')",
             write={
                 "duckdb": "EPOCH(STRPTIME('2020-01-01', '%Y-%m-%d'))",
-                "hive": "UNIX_TIMESTAMP('2020-01-01', 'yyyy-MM-dd')",
+                "hive": "UNIX_TIMESTAMP('2020-01-01', 'yyyy-M-d')",
                 "presto": "TO_UNIXTIME(COALESCE(TRY(DATE_PARSE(CAST('2020-01-01' AS VARCHAR), '%Y-%m-%d')), PARSE_DATETIME(DATE_FORMAT(CAST('2020-01-01' AS TIMESTAMP), '%Y-%m-%d'), 'yyyy-MM-dd')))",
                 "starrocks": "UNIX_TIMESTAMP('2020-01-01', '%Y-%m-%d')",
                 "doris": "UNIX_TIMESTAMP('2020-01-01', '%Y-%m-%d')",
@@ -1217,9 +1292,9 @@ class TestDialect(Validator):
                 "drill": "TO_DATE(x, 'yyyy-MM-dd''T''HH:mm:ss')",
                 "mysql": "STR_TO_DATE(x, '%Y-%m-%dT%T')",
                 "starrocks": "STR_TO_DATE(x, '%Y-%m-%dT%T')",
-                "hive": "CAST(FROM_UNIXTIME(UNIX_TIMESTAMP(x, 'yyyy-MM-ddTHH:mm:ss')) AS DATE)",
+                "hive": "CAST(FROM_UNIXTIME(UNIX_TIMESTAMP(x, 'yyyy-M-dTH:m:s')) AS DATE)",
                 "presto": "CAST(DATE_PARSE(x, '%Y-%m-%dT%T') AS DATE)",
-                "spark": "TO_DATE(x, 'yyyy-MM-ddTHH:mm:ss')",
+                "spark": "TO_DATE(x, 'yyyy-M-dTH:m:s')",
                 "doris": "STR_TO_DATE(x, '%Y-%m-%dT%T')",
             },
         )
@@ -1231,7 +1306,7 @@ class TestDialect(Validator):
                 "starrocks": "STR_TO_DATE(x, '%Y-%m-%d')",
                 "hive": "CAST(x AS DATE)",
                 "presto": "CAST(DATE_PARSE(x, '%Y-%m-%d') AS DATE)",
-                "spark": "TO_DATE(x)",
+                "spark": "TO_DATE(x, 'yyyy-M-d')",
                 "doris": "STR_TO_DATE(x, '%Y-%m-%d')",
             },
         )
@@ -2081,6 +2156,29 @@ class TestDialect(Validator):
 
     def test_set_operators(self):
         self.validate_all(
+            "SELECT * FROM a UNION SELECT * FROM b OFFSET 1",
+            write={
+                "": "SELECT * FROM a UNION SELECT * FROM b OFFSET 1",
+                "clickhouse": "SELECT * FROM (SELECT * FROM a UNION DISTINCT SELECT * FROM b) AS _l_0 OFFSET 1",
+                "tsql": "SELECT * FROM (SELECT * FROM a UNION SELECT * FROM b) AS _l_0 ORDER BY (SELECT NULL) OFFSET 1 ROWS",
+            },
+        )
+        self.validate_all(
+            "SELECT * FROM a UNION SELECT * FROM b ORDER BY x LIMIT 1 OFFSET 1",
+            write={
+                "": "SELECT * FROM a UNION SELECT * FROM b ORDER BY x LIMIT 1 OFFSET 1",
+                "clickhouse": "SELECT * FROM (SELECT * FROM a UNION DISTINCT SELECT * FROM b) AS _l_0 ORDER BY x NULLS FIRST LIMIT 1 OFFSET 1",
+                "tsql": "SELECT * FROM a UNION SELECT * FROM b ORDER BY x OFFSET 1 ROWS FETCH FIRST 1 ROWS ONLY",
+            },
+        )
+        self.validate_all(
+            "SELECT a FROM x UNION SELECT a FROM y FETCH FIRST 2 ROWS ONLY",
+            write={
+                "clickhouse": "SELECT * FROM (SELECT a FROM x UNION DISTINCT SELECT a FROM y) AS _l_0 LIMIT 2",
+                "tsql": "SELECT * FROM (SELECT a FROM x UNION SELECT a FROM y) AS _l_0 ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH FIRST 2 ROWS ONLY",
+            },
+        )
+        self.validate_all(
             "SELECT * FROM a UNION SELECT * FROM b ORDER BY x LIMIT 1",
             write={
                 "": "SELECT * FROM a UNION SELECT * FROM b ORDER BY x LIMIT 1",
@@ -2230,7 +2328,7 @@ class TestDialect(Validator):
             write={
                 "bigquery": "LOWER(x) LIKE LOWER('%y')",
                 "clickhouse": "x ILIKE '%y'",
-                "drill": "x `ILIKE` '%y'",
+                "drill": "ILIKE(x, '%y')",
                 "duckdb": "x ILIKE '%y'",
                 "hive": "LOWER(x) LIKE LOWER('%y')",
                 "mysql": "LOWER(x) LIKE LOWER('%y')",
@@ -2243,6 +2341,18 @@ class TestDialect(Validator):
                 "starrocks": "LOWER(x) LIKE LOWER('%y')",
                 "trino": "LOWER(x) LIKE LOWER('%y')",
                 "doris": "LOWER(x) LIKE LOWER('%y')",
+            },
+        )
+        self.validate_all(
+            "x NOT ILIKE '%y'",
+            read={
+                "postgres": "x NOT ILIKE '%y'",
+            },
+            write={
+                "drill": "NOT ILIKE(x, '%y')",
+                "hive": "LOWER(x) NOT LIKE LOWER('%y')",
+                "presto": "LOWER(x) NOT LIKE LOWER('%y')",
+                "postgres": "x NOT ILIKE '%y'",
             },
         )
         self.validate_all(
@@ -2746,18 +2856,50 @@ class TestDialect(Validator):
             "CAST(x AS DECIMAL) / NULLIF(y, 0)",
         )
 
-    def test_limit(self):
-        self.validate_identity("WITH t AS (SELECT 1 AS all) SELECT 1 FROM t LIMIT all")
+    def test_fetch_first_implicit_count(self):
+        # "FETCH FIRST ROWS ONLY" without an explicit count selects one row per
+        # the SQL standard. Dialects that render FETCH as LIMIT previously emitted
+        # a bare "LIMIT", which is invalid SQL and fails to re-parse.
         self.validate_all(
-            "WITH t AS (SELECT 1 AS all) SELECT 1 FROM t",
-            read={
-                "databricks": "WITH t AS (SELECT 1 AS all) SELECT 1 FROM t LIMIT all",
-                "duckdb": "WITH t AS (SELECT 1 AS all) SELECT 1 FROM t LIMIT all",
-                "presto": "WITH t AS (SELECT 1 AS all) SELECT 1 FROM t LIMIT all",
-                "postgres": "WITH t AS (SELECT 1 AS all) SELECT 1 FROM t LIMIT all",
-                "spark": "WITH t AS (SELECT 1 AS all) SELECT 1 FROM t LIMIT all",
+            "SELECT * FROM t FETCH FIRST ROWS ONLY",
+            write={
+                "postgres": "SELECT * FROM t FETCH FIRST ROWS ONLY",
+                "presto": "SELECT * FROM t FETCH FIRST ROWS ONLY",
+                "oracle": "SELECT * FROM t FETCH FIRST ROWS ONLY",
+                "mysql": "SELECT * FROM t LIMIT 1",
+                "sqlite": "SELECT * FROM t LIMIT 1",
+                "duckdb": "SELECT * FROM t LIMIT 1",
+                "bigquery": "SELECT * FROM t LIMIT 1",
+                "spark": "SELECT * FROM t LIMIT 1",
+                "hive": "SELECT * FROM t LIMIT 1",
+                "redshift": "SELECT * FROM t LIMIT 1",
+                "starrocks": "SELECT * FROM t LIMIT 1",
+                "doris": "SELECT * FROM t LIMIT 1",
             },
         )
+
+        # An explicit count must be preserved, not defaulted to one.
+        self.validate_all(
+            "SELECT * FROM t FETCH FIRST 10 ROWS ONLY",
+            write={
+                "mysql": "SELECT * FROM t LIMIT 10",
+                "oracle": "SELECT * FROM t FETCH FIRST 10 ROWS ONLY",
+            },
+        )
+
+        # The generated SQL must round-trip (be re-parseable and idempotent) in
+        # every LIMIT-based dialect.
+        for dialect in ("mysql", "sqlite", "duckdb", "bigquery", "spark", "redshift"):
+            with self.subTest(dialect=dialect):
+                once = parse_one("SELECT * FROM t FETCH FIRST ROWS ONLY", read=dialect).sql(
+                    dialect=dialect
+                )
+                self.assertEqual(once, "SELECT * FROM t LIMIT 1")
+                twice = parse_one(once, read=dialect).sql(dialect=dialect)
+                self.assertEqual(once, twice)
+
+    def test_limit(self):
+        self.validate_identity("WITH t AS (SELECT 1 AS all) SELECT 1 FROM t LIMIT all")
 
         self.validate_all(
             "SELECT * FROM data LIMIT 10, 20",
@@ -3046,7 +3188,27 @@ SELECT
             write={"sqlite": "BEGIN IMMEDIATE TRANSACTION"},
         )
 
+    def test_update(self):
+        for sql in (
+            "UPDATE t SET a = x OR y",
+            "UPDATE t SET a = b AND c WHERE id = 1",
+            "UPDATE t SET a = x OR y AND z, b = x = y WHERE id = 1",
+            "UPDATE t SET flag = COALESCE(id IN (SELECT id FROM s), FALSE) OR COALESCE(sid IN (SELECT sid FROM u), FALSE)",
+        ):
+            with self.subTest(sql=sql):
+                self.validate_all(
+                    sql,
+                    read={dialect: sql for dialect in ("postgres", "duckdb", "trino", "mysql")},
+                    write={dialect: sql for dialect in ("postgres", "duckdb", "trino", "mysql")},
+                )
+
     def test_merge(self):
+        sql = "MERGE INTO target AS t USING source AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = s.x OR s.y, b = s.x AND s.y WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)"
+        self.validate_all(
+            sql,
+            read={dialect: sql for dialect in ("postgres", "duckdb", "trino")},
+            write={dialect: sql for dialect in ("postgres", "duckdb", "trino")},
+        )
         self.validate_all(
             """
             MERGE INTO target USING source ON target.id = source.id
@@ -3239,7 +3401,7 @@ SELECT
                 "presto": "SELECT COUNT_IF(col % 2 = 0) FROM foo",
                 "snowflake": "SELECT COUNT_IF(col % 2 = 0) FROM foo",
                 "sqlite": "SELECT SUM(IIF(col % 2 = 0, 1, 0)) FROM foo",
-                "tsql": "SELECT COUNT_IF(col % 2 = 0) FROM foo",
+                "tsql": "SELECT COUNT(IIF(col % 2 = 0, 1, NULL)) FROM foo",
                 "postgres": "SELECT SUM(CASE WHEN col % 2 = 0 THEN 1 ELSE 0 END) FROM foo",
                 "redshift": "SELECT SUM(CASE WHEN col % 2 = 0 THEN 1 ELSE 0 END) FROM foo",
             },
@@ -3256,7 +3418,7 @@ SELECT
                 "databricks": "SELECT COUNT_IF(col % 2 = 0) FILTER(WHERE col < 1000) FROM foo",
                 "presto": "SELECT COUNT_IF(col % 2 = 0) FILTER(WHERE col < 1000) FROM foo",
                 "sqlite": "SELECT SUM(IIF(col % 2 = 0, 1, 0)) FILTER(WHERE col < 1000) FROM foo",
-                "tsql": "SELECT COUNT_IF(col % 2 = 0) FILTER(WHERE col < 1000) FROM foo",
+                "tsql": "SELECT COUNT(IIF(col < 1000 AND col % 2 = 0, 1, NULL)) FROM foo",
             },
         )
 
@@ -4028,6 +4190,37 @@ FROM subquery2""",
                     "postgres": f"PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x){suffix}",
                 },
             )
+
+    def test_filter(self):
+        self.validate_all(
+            "SELECT SUM(x) FILTER(WHERE c = 'US'), COUNT(*) FILTER(WHERE c > 1), COUNT(DISTINCT x) FILTER(WHERE c > 1) FROM t",
+            write={
+                "bigquery": "SELECT SUM(IF(c = 'US', x, NULL)), COUNTIF(c > 1), COUNT(DISTINCT IF(c > 1, x, NULL)) FROM t",
+                "snowflake": "SELECT SUM(IFF(c = 'US', x, NULL)), COUNT_IF(c > 1), COUNT(DISTINCT IFF(c > 1, x, NULL)) FROM t",
+                "tsql": "SELECT SUM(IIF(c = 'US', x, NULL)), COUNT(IIF(c > 1, 1, NULL)), COUNT_BIG(DISTINCT IIF(c > 1, x, NULL)) FROM t",
+            },
+        )
+        self.validate_all(
+            "SELECT ARRAY_AGG(x ORDER BY y NULLS FIRST) FILTER(WHERE c > 1) FROM t",
+            write={
+                "bigquery": "SELECT ARRAY_AGG(IF(c > 1, x, NULL) IGNORE NULLS ORDER BY y) FROM t",
+                "snowflake": "SELECT ARRAY_AGG(IFF(c > 1, x, NULL)) WITHIN GROUP (ORDER BY y NULLS FIRST) FROM t",
+            },
+        )
+
+    def test_filter_within_group(self):
+        self.validate_all(
+            "SELECT ARRAY_AGG(x) WITHIN GROUP (ORDER BY y) FILTER(WHERE z > 0) FROM t",
+            write={
+                "snowflake": "SELECT ARRAY_AGG(IFF(z > 0, x, NULL)) WITHIN GROUP (ORDER BY y NULLS FIRST) FROM t",
+            },
+        )
+        self.validate_all(
+            "SELECT FOO(x) WITHIN GROUP (ORDER BY y) FILTER(WHERE z > 0) FROM t",
+            write={
+                "snowflake": UnsupportedError,
+            },
+        )
 
     def test_current_schema(self):
         self.validate_all(
@@ -4951,11 +5144,16 @@ FROM subquery2""",
                 "": "x IS NOT UNKNOWN",
                 "bigquery": "x IS NOT UNKNOWN",
                 "mysql": "x IS NOT UNKNOWN",
-                "postgres": "x IS NOT UNKNOWN",
                 "redshift": "x IS NOT UNKNOWN",
                 "duckdb": "x IS NOT UNKNOWN",
                 "spark": "x IS NOT UNKNOWN",
                 "databricks": "x IS NOT UNKNOWN",
+            },
+        )
+        self.validate_all(
+            "x IS NOT NULL",
+            read={
+                "postgres": "x IS NOT UNKNOWN",
             },
         )
 
@@ -4975,6 +5173,11 @@ FROM subquery2""",
                 "": "SELECT col IS NOT NULL::BOOLEAN FROM (SELECT 1 AS col) AS t",
                 "duckdb": "SELECT col IS NOT NULL::BOOLEAN FROM (SELECT 1 AS col) AS t",
                 "redshift": "SELECT col IS NOT NULL::BOOLEAN FROM (SELECT 1 AS col) AS t",
+            },
+        )
+        self.validate_all(
+            "SELECT CAST(col IS NOT NULL AS BOOLEAN) FROM (SELECT 1 AS col) AS t",
+            read={
                 "postgres": "SELECT col IS NOT NULL::BOOLEAN FROM (SELECT 1 AS col) AS t",
             },
         )
@@ -5273,6 +5476,10 @@ FROM subquery2""",
         self.validate_identity("SELECT 1 OPERATOR(+) 2")
         self.validate_identity("SELECT 1 OPERATOR(+) /* foo */ 2")
         self.validate_identity("SELECT 1 OPERATOR(pg_catalog.+) 2")
+        self.validate_identity("SELECT 1 operator", "SELECT 1 AS operator")
+        self.validate_identity(
+            "SELECT 1 OPERATOR(+) 2 operator", "SELECT 1 OPERATOR(+) 2 AS operator"
+        )
 
     def test_json_keys(self):
         self.validate_all(
@@ -5362,3 +5569,8 @@ FROM subquery2""",
         result = parse_one("SELECT DOUBLE_IT(5)", dialect=MyDialect)
         self.assertIsInstance(result.expressions[0], exp.Mul)
         self.assertEqual(result.sql(), "SELECT 2 * 5")
+
+    def test_agg(self):
+        expression = self.validate_identity("SELECT AGG(m), AGG(m) AS x, AGG(t.m) FROM t")
+        self.assertIsInstance(expression.selects[0], exp.Agg)
+        self.assertEqual([s.output_name for s in expression.selects], ["m", "x", "m"])

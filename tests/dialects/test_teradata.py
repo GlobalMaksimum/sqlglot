@@ -192,6 +192,8 @@ class TestTeradata(Validator):
 
     def test_mod(self):
         self.validate_all("a MOD b", write={"teradata": "a MOD b", "mysql": "a % b"})
+        self.validate_identity("SELECT MOD(8, 5)", "SELECT 8 MOD 5")
+        self.validate_identity("SELECT 2 ** MOD(8, 5)", "SELECT 2 ** (8 MOD 5)")
 
     def test_power(self):
         self.validate_all("a ** b", write={"teradata": "a ** b", "mysql": "POWER(a, b)"})
@@ -233,9 +235,9 @@ class TestTeradata(Validator):
             write={
                 "teradata": "CAST('1992-01' AS DATE FORMAT 'YYYY-DD')",
                 "bigquery": "PARSE_DATE('%Y-%d', '1992-01')",
-                "databricks": "TO_DATE('1992-01', 'yyyy-dd')",
+                "databricks": "TO_DATE('1992-01', 'yyyy-d')",
                 "mysql": "STR_TO_DATE('1992-01', '%Y-%d')",
-                "spark": "TO_DATE('1992-01', 'yyyy-dd')",
+                "spark": "TO_DATE('1992-01', 'yyyy-d')",
                 "": "STR_TO_DATE('1992-01', '%Y-%d')",
             },
         )

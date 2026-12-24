@@ -12,6 +12,8 @@ class Redshift(Postgres):
     # https://docs.aws.amazon.com/redshift/latest/dg/r_names.html
     NORMALIZATION_STRATEGY = NormalizationStrategy.CASE_INSENSITIVE
 
+    NORMALIZE_NOT_NULL = True
+
     EXPRESSION_METADATA = EXPRESSION_METADATA.copy()
     SUPPORTS_USER_DEFINED_TYPES = False
     INDEX_OFFSET = 0
@@ -33,7 +35,12 @@ class Redshift(Postgres):
 
     Parser = RedshiftParser
 
+    UNESCAPED_SEQUENCES = {"\\a": "a", "\\v": "v"}
+
     class Tokenizer(Postgres.Tokenizer):
+        NUMERIC_ESCAPES = {"0": (8, 1, 3, 0o777)}
+        NUMERIC_ESCAPES_ARE_BYTES = True
+        DROP_UNKNOWN_ESCAPES = True
         BIT_STRINGS = []
         HEX_STRINGS = []
         STRING_ESCAPES = ["\\", "'"]

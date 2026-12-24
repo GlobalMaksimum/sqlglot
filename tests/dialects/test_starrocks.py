@@ -12,6 +12,9 @@ class TestStarrocks(Validator):
         self.validate_identity("SELECT ARRAY_JOIN([1, 3, 5, NULL], '_', 'NULL')")
         self.validate_identity("SELECT ARRAY_JOIN([1, 3, 5, NULL], '_')")
         self.validate_identity("ALTER TABLE a SWAP WITH b")
+        self.validate_identity(
+            "ALTER TABLE t PARTITION BY DATE_TRUNC('MONTH', dt) DISTRIBUTED BY HASH (a) BUCKETS 4"
+        )
         self.validate_identity("SELECT ARRAY_AGG(a) FROM x")
         self.validate_identity("SELECT ST_POINT(10, 20)")
         self.validate_identity("SELECT ST_DISTANCE_SPHERE(10.1, 20.2, 30.3, 40.4)")
@@ -136,9 +139,30 @@ class TestStarrocks(Validator):
             "WITH RECURSIVE _generated_dates(date_week) AS (SELECT CAST('2020-01-01' AS DATE) AS date_week UNION ALL SELECT CAST(DATE_ADD(date_week, INTERVAL 1 WEEK) AS DATE) FROM _generated_dates WHERE CAST(DATE_ADD(date_week, INTERVAL 1 WEEK) AS DATE) <= CAST('2020-02-01' AS DATE)) SELECT * FROM (SELECT date_week FROM _generated_dates) AS _generated_dates",
         )
 
+    def test_table_function(self):
+        # https://docs.starrocks.io/docs/sql-reference/sql-functions/table-functions/generate_series/
+        self.validate_identity("SELECT * FROM TABLE(GENERATE_SERIES(0, 10))").args[
+            "from_"
+        ].this.assert_is(exp.TableFromRows).this.assert_is(exp.GenerateSeries)
+        self.validate_identity("SELECT generate_series FROM TABLE(GENERATE_SERIES(0, 10, 2)) AS t")
+        self.validate_identity("SELECT x FROM TABLE(GENERATE_SERIES(0, 10)) AS t(x)")
+
+        self.validate_identity("SELECT * FROM t, GENERATE_SERIES(t.s, t.e)")
+
     def test_ddl(self):
         self.validate_identity("INSERT OVERWRITE my_table SELECT * FROM other_table")
         self.validate_identity("CREATE TABLE t (c INT) COMMENT 'c'")
+
+        self.validate_identity("DROP TABLE my_table")
+        self.validate_identity("DROP TABLE IF EXISTS example_db.my_table")
+        self.validate_identity("DROP TABLE my_table FORCE")
+        self.validate_identity("DROP TEMPORARY TABLE my_table FORCE")
+
+        self.validate_identity("REFRESH EXTERNAL TABLE hive1")
+        self.validate_identity("REFRESH EXTERNAL TABLE hive_catalog.hive_db.hive_table")
+        self.validate_identity(
+            "REFRESH EXTERNAL TABLE hudi1 PARTITION('date=2022-12-20', 'date=2022-12-21')"
+        )
 
         ddl_sqls = [
             "PARTITION BY (col1, col2)",
@@ -230,6 +254,9 @@ class TestStarrocks(Validator):
 
         # RENAME table without TO keyword
         self.validate_identity("ALTER TABLE t1 RENAME t2")
+        self.validate_identity(
+            "ALTER TABLE t ADD COLUMN c INT TO r1, ADD COLUMN d INT", check_command_warning=True
+        )
 
     def test_identity(self):
         self.validate_identity("SELECT CAST(`a`.`b` AS INT) FROM foo")
@@ -333,6 +360,36 @@ class TestStarrocks(Validator):
                         "spark": "SELECT id, t.col FROM tbl LATERAL VIEW EXPLODE(scores) t AS col",
                     },
                 )
+
+    def test_ignore_respect_nulls(self):
+        for func in ("FIRST_VALUE", "LAST_VALUE", "LAG", "LEAD"):
+            with self.subTest(func=func):
+                self.validate_identity(f"SELECT {func}(x IGNORE NULLS) OVER (ORDER BY t)")
+
+        for func in ("LAG", "LEAD"):
+            with self.subTest(func=func):
+                self.validate_identity(f"SELECT {func}(x IGNORE NULLS, 2) OVER (ORDER BY t)")
+                self.validate_identity(f"SELECT {func}(x IGNORE NULLS, 2, 0) OVER (ORDER BY t)")
+
+        # IGNORE NULLS follows the first argument, wherever the source puts it
+        self.validate_identity(
+            "SELECT LAG(x, 1, 0) IGNORE NULLS OVER (ORDER BY t)",
+            "SELECT LAG(x IGNORE NULLS, 1, 0) OVER (ORDER BY t)",
+        )
+        self.validate_all(
+            "SELECT LEAD(x IGNORE NULLS, 1, 0) OVER (ORDER BY t)",
+            read={"duckdb": "SELECT LEAD(x, 1, 0 IGNORE NULLS) OVER (ORDER BY t NULLS FIRST)"},
+        )
+        self.validate_all(
+            "SELECT LAST_VALUE(x IGNORE NULLS) OVER (ORDER BY t)",
+            read={"bigquery": "SELECT LAST_VALUE(x IGNORE NULLS) OVER (ORDER BY t)"},
+        )
+
+        # RESPECT NULLS is the default behavior, and StarRocks rejects the keyword
+        self.validate_all(
+            "SELECT LAST_VALUE(x) OVER (ORDER BY t)",
+            read={"bigquery": "SELECT LAST_VALUE(x RESPECT NULLS) OVER (ORDER BY t)"},
+        )
 
     def test_analyze(self):
         self.validate_identity("ANALYZE TABLE TBL(c1, c2) PROPERTIES ('prop1'=val1)")

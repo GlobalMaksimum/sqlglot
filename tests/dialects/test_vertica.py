@@ -135,7 +135,7 @@ class TestVertica(Validator):
             read={"trino": "SELECT APPROX_PERCENTILE(a, 0.5) FROM t"},
         )
         self.validate_all(
-            "SELECT COUNT(CASE WHEN c THEN 1 END), COUNT(DISTINCT CASE WHEN c THEN a END), SUM(CASE WHEN c THEN a END) FROM t",
+            "SELECT COUNT(CASE WHEN c THEN 1 END), COUNT(DISTINCT CASE WHEN c THEN a ELSE NULL END), SUM(CASE WHEN c THEN a ELSE NULL END) FROM t",
             read={
                 "postgres": "SELECT COUNT(*) FILTER (WHERE c), COUNT(DISTINCT a) FILTER (WHERE c), SUM(a) FILTER (WHERE c) FROM t"
             },

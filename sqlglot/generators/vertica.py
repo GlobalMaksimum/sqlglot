@@ -5,6 +5,7 @@ from functools import reduce
 from sqlglot import exp, generator, transforms
 from sqlglot.dialects.dialect import (
     date_delta_sql,
+    no_filter_sql,
     rename_func,
     strposition_sql,
     timestamptrunc_sql,
@@ -59,10 +60,10 @@ class VerticaGenerator(generator.Generator):
     # NULLS FIRST/LAST is only accepted inside OVER (...); a plain ORDER BY gets an
     # extra sort key instead (see ordered_sql)
     NULL_ORDERING_SUPPORTED = None
-    # No FILTER (WHERE ...) on aggregates
-    AGGREGATE_FILTER_SUPPORTED = False
     # No VALUES lists in FROM; they become UNION ALL
     VALUES_AS_TABLE = False
+    # No CLUSTER BY / DISTRIBUTE BY / SORT BY
+    AFTER_HAVING_MODIFIER_TRANSFORMS = generator.AFTER_HAVING_MODIFIER_TRANSFORMS
 
     TYPE_MAPPING = {
         **generator.Generator.TYPE_MAPPING,
@@ -85,10 +86,16 @@ class VerticaGenerator(generator.Generator):
         **generator.Generator.TRANSFORMS,
         exp.ApproxDistinct: rename_func("APPROXIMATE_COUNT_DISTINCT"),
         exp.ApproxQuantile: _approx_percentile_sql,
+        # No COUNT_IF in Vertica
+        exp.CountIf: lambda self, e: self.func(
+            "COUNT", exp.If(this=e.this, true=exp.Literal.number(1))
+        ),
         exp.DateAdd: _timestampadd_sql,
         exp.DateSub: _timestampadd_sql,
         exp.DateDiff: date_delta_sql("DATEDIFF"),
         exp.DateTrunc: timestamptrunc_sql(),
+        # No FILTER (WHERE ...) on aggregates
+        exp.Filter: no_filter_sql,
         exp.GroupConcat: _listagg_sql,
         exp.Hex: rename_func("TO_HEX"),
         exp.IntDiv: lambda self, e: self.binary(e, "//"),
@@ -135,19 +142,6 @@ class VerticaGenerator(generator.Generator):
             finally:
                 del self.NULL_ORDERING_SUPPORTED
         return super().ordered_sql(expression)
-
-    def filter_sql(self, expression: exp.Filter) -> str:
-        # AGG(x) FILTER (WHERE c) is rewritten to AGG(CASE WHEN c THEN x END). The generic
-        # rewrite puts * or DISTINCT inside the CASE, which is invalid SQL.
-        agg_arg = expression.this.this
-        if isinstance(agg_arg, exp.Star):
-            agg_arg.replace(exp.Literal.number(1))
-        elif isinstance(agg_arg, exp.Distinct):
-            cond = expression.expression.this
-            for arg in agg_arg.expressions:
-                arg.replace(exp.If(this=cond.copy(), true=arg.copy()))
-            return self.sql(expression.this)
-        return super().filter_sql(expression)
 
     def concat_sql(self, expression: exp.Concat) -> str:
         # Vertica's CONCAT accepts exactly two arguments, so nest the calls:

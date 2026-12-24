@@ -146,6 +146,14 @@ SELECT * FROM (SELECT * FROM c.db.tbl1 AS tbl1 JOIN c.db.tbl2 AS tbl2 ON id1 = i
 SELECT * FROM ((tbl1 AS tbl1 JOIN tbl2 AS tbl2 ON id1 = id2 JOIN tbl3 AS tbl3 ON id1 = id3)) AS _0;
 SELECT * FROM (SELECT * FROM c.db.tbl1 AS tbl1 JOIN c.db.tbl2 AS tbl2 ON id1 = id2 JOIN c.db.tbl3 AS tbl3 ON id1 = id3) AS _0;
 
+# title: join construct with joins on multiple levels of parentheses
+SELECT * FROM ((t1 CROSS JOIN t2) CROSS JOIN t3) AS t;
+SELECT * FROM (SELECT * FROM c.db.t1 AS t1 CROSS JOIN c.db.t2 AS t2 CROSS JOIN c.db.t3 AS t3) AS t;
+
+# title: join construct starting with a subquery
+SELECT * FROM ((SELECT * FROM t1) CROSS JOIN t2) AS t;
+SELECT * FROM (SELECT * FROM (SELECT * FROM c.db.t1 AS t1) AS _0 CROSS JOIN c.db.t2 AS t2) AS t;
+
 # title: join construct within join construct
 SELECT * FROM (tbl1 AS tbl1 JOIN (tbl2 AS tbl2 JOIN tbl3 AS tbl3 ON id2 = id3) AS _0 ON id1 = id3) AS _1;
 SELECT * FROM (SELECT * FROM c.db.tbl1 AS tbl1 JOIN (SELECT * FROM c.db.tbl2 AS tbl2 JOIN c.db.tbl3 AS tbl3 ON id2 = id3) AS _0 ON id1 = id3) AS _1;
@@ -165,6 +173,10 @@ SELECT x FROM c.db.t AS t, LATERAL UNNEST(t.xs) AS x;
 # title: lateral unnest without alias
 SELECT x FROM t, LATERAL UNNEST(t.xs);
 SELECT x FROM c.db.t AS t, LATERAL UNNEST(t.xs) AS _0;
+
+# title: multiple lateral unnests without aliases each get a distinct alias
+SELECT x FROM t, LATERAL UNNEST(t.xs), LATERAL UNNEST(t.ys);
+SELECT x FROM c.db.t AS t, LATERAL UNNEST(t.xs) AS _0, LATERAL UNNEST(t.ys) AS _1;
 
 # title: table with ordinality
 SELECT * FROM t CROSS JOIN JSON_ARRAY_ELEMENTS(t.response) WITH ORDINALITY AS kv_json;
@@ -261,6 +273,16 @@ SELECT * FROM c.db.x AS _1 WHERE _1.a = (SELECT SUM(_0.c) AS c FROM c.db.y AS _0
 SELECT t.foo FROM t AS t, (SELECT t.bar FROM t AS t);
 SELECT _2.foo FROM c.db.t AS _2, (SELECT _0.bar FROM c.db.t AS _0) AS _1;
 
+# title: canonicalize table referenced by lateral unnest
+# canonicalize_table_aliases: true
+SELECT t.a, x FROM t, UNNEST(t.arr) AS x;
+SELECT _0.a, x FROM c.db.t AS _0, UNNEST(_0.arr) AS _1;
+
+# title: canonicalize lateral unnest referencing a previous unnest
+# canonicalize_table_aliases: true
+SELECT t.a, x, z FROM t, UNNEST(t.arr) AS x, UNNEST(x.b) AS z;
+SELECT _0.a, x, z FROM c.db.t AS _0, UNNEST(_0.arr) AS _1, UNNEST(_1.b) AS _2;
+
 # title: Qualify GENERATE_SERIES with its default column generate_series
 # dialect: postgres
 SELECT generate_series FROM GENERATE_SERIES(1,2);
@@ -281,6 +303,21 @@ SELECT g FROM GENERATE_SERIES(1, 2) AS t(g);
 # canonicalize_table_aliases: true
 SELECT g FROM GENERATE_SERIES(1,2) AS t(g);
 SELECT g FROM GENERATE_SERIES(1, 2) AS _0(g);
+
+# title: Qualify TABLE(GENERATE_SERIES()) with its default column generate_series
+# dialect: starrocks
+SELECT generate_series FROM TABLE(GENERATE_SERIES(0, 10));
+SELECT generate_series FROM TABLE(GENERATE_SERIES(0, 10)) AS _0(generate_series);
+
+# title: Qualify TABLE(GENERATE_SERIES()) with a table alias, which does not rename the column
+# dialect: starrocks
+SELECT generate_series FROM TABLE(GENERATE_SERIES(0, 10)) AS t;
+SELECT generate_series FROM TABLE(GENERATE_SERIES(0, 10)) AS t(generate_series);
+
+# title: Qualify TABLE(GENERATE_SERIES()) with alias on table and columns
+# dialect: starrocks
+SELECT g FROM TABLE(GENERATE_SERIES(0, 10)) AS t(g);
+SELECT g FROM TABLE(GENERATE_SERIES(0, 10)) AS t(g);
 
 # title: Qualify JSONB_TO_RECORDSET with typed alias columns and canonicalize_table_aliases
 # dialect: postgres

@@ -9,6 +9,9 @@ from sqlglot.tokens import TokenType
 
 
 class StarRocksParser(MySQLParser):
+    # Unlike MySQL, dropping a column requires the COLUMN keyword
+    ALTER_DROP_REQUIRES_COLUMN = True
+
     # StarRocks supports LEFT SEMI JOIN and LEFT ANTI JOIN natively
     # https://docs.starrocks.io/docs/sql-reference/sql-statements/table_bucket_part_index/SELECT/SELECT_JOIN/
     TABLE_ALIAS_TOKENS = MySQLParser.TABLE_ALIAS_TOKENS - {TokenType.ANTI, TokenType.SEMI}
@@ -31,6 +34,9 @@ class StarRocksParser(MySQLParser):
         # StarRocks' MAP() is a variadic constructor: MAP(k1, v1, k2, v2, ...)
         # https://docs.starrocks.io/docs/sql-reference/sql-functions/map-functions/map/
         "MAP": parser.build_var_map,
+        # TABLE(<tvf>) wraps a table function invocation whose arguments are constants
+        # https://docs.starrocks.io/docs/sql-reference/sql-functions/table-functions/generate_series/
+        "TABLE": lambda args: exp.TableFromRows(this=seq_get(args, 0)),
     }
 
     PROPERTY_PARSERS = {

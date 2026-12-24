@@ -52,17 +52,19 @@ class Hive(Dialect):
         "yy": "%y",
         "MMMM": "%B",
         "MMM": "%b",
-        "MM": "%m",
+        # Hive 4.0+ parses MM/dd/HH/hh/mm/ss strictly (java.time.DateTimeFormatter, see
+        # HIVE-25458/HIVE-25576)
+        "MM": "%mstrict",
         "M": "%-m",
-        "dd": "%d",
+        "dd": "%dstrict",
         "d": "%-d",
-        "HH": "%H",
+        "HH": "%Hstrict",
         "H": "%-H",
-        "hh": "%I",
+        "hh": "%Istrict",
         "h": "%-I",
-        "mm": "%M",
+        "mm": "%Mstrict",
         "m": "%-M",
-        "ss": "%S",
+        "ss": "%Sstrict",
         "s": "%-S",
         "SSSSSS": "%f",
         "a": "%p",
@@ -86,7 +88,20 @@ class Hive(Dialect):
             TokenType.DASH,
         }
 
+    UNESCAPED_SEQUENCES = {
+        "\\0": "\0",
+        "\\Z": "\x1a",
+        "\\%": "\\%",
+        "\\_": "\\_",
+        "\\a": "a",
+        "\\f": "f",
+        "\\v": "v",
+    }
+
     class Tokenizer(tokens.Tokenizer):
+        NUMERIC_ESCAPES = {"u": (16, 4, 4, 0xFFFF), "0": (8, 3, 3, 0x7F)}
+        DROP_UNKNOWN_ESCAPES = True
+        LONE_SURROGATE_REPLACEMENT = "?"
         QUOTES = ["'", '"']
         IDENTIFIERS = ["`"]
         STRING_ESCAPES = ["\\"]
@@ -107,8 +122,6 @@ class Hive(Dialect):
             "MINUS": TokenType.EXCEPT,
             "MSCK REPAIR": TokenType.COMMAND,
             "REFRESH": TokenType.REFRESH,
-            "TIMESTAMP AS OF": TokenType.TIMESTAMP_SNAPSHOT,
-            "VERSION AS OF": TokenType.VERSION_SNAPSHOT,
             "SERDEPROPERTIES": TokenType.SERDE_PROPERTIES,
         }
 

@@ -42,7 +42,15 @@ class AutoIncrementProperty(Property):
 
 
 class AutoRefreshProperty(Property):
-    arg_types = {"this": True}
+    arg_types = {
+        "this": False,
+        "cadence": False,
+        "offset": False,
+        "randomize": False,
+        "expressions": False,
+        "settings": False,
+        "append": False,
+    }
 
 
 class BackupProperty(Property):
@@ -616,7 +624,9 @@ class Properties(Expression):
         "INCLUDE": IncludeProperty,
     }
 
-    PROPERTY_TO_NAME: t.ClassVar[dict[type[Property], str]] = {}
+    PROPERTY_TO_NAME: t.ClassVar[dict[type[Property], str]] = {
+        v: k for k, v in NAME_TO_PROPERTY.items()
+    }
 
     # CREATE property locations
     # Form: schema specified
@@ -644,7 +654,3 @@ class Properties(Expression):
                 expressions.append(Property(this=Literal.string(key), value=convert(value)))
 
         return cls(expressions=expressions)
-
-
-# TODO (mypyc)
-Properties.PROPERTY_TO_NAME = {v: k for k, v in Properties.NAME_TO_PROPERTY.items()}

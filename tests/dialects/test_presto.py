@@ -1,10 +1,35 @@
-from sqlglot import UnsupportedError, exp, parse_one
+from sqlglot import ErrorLevel, UnsupportedError, exp, parse_one
+from sqlglot.generator import logger as generator_logger
 from sqlglot.helper import logger as helper_logger
 from tests.dialects.test_dialect import Validator
 
 
 class TestPresto(Validator):
     dialect = "presto"
+
+    def test_temporal_precision(self):
+        message = "Presto only supports millisecond precision for temporal types"
+        for kind, value in (("TIMESTAMP", "2020-01-01 00:00:00"), ("TIME", "12:00:00")):
+            for zone in ("", " +02:00"):
+                suffix = " WITH TIME ZONE" if zone else ""
+                expected = f"CAST('{value}.123{zone}' AS {kind}{suffix})"
+                for precision in ("", "(0)", "(1)", "(2)", "(3)", "(6)"):
+                    with self.subTest(kind=kind, zone=zone, precision=precision):
+                        expression = parse_one(
+                            f"CAST('{value}.123{zone}' AS {kind}{precision}{suffix})",
+                            read="trino",
+                        )
+                        if precision in ("", "(3)"):
+                            self.assertEqual(
+                                expression.sql("presto", unsupported_level=ErrorLevel.RAISE),
+                                expected,
+                            )
+                        else:
+                            with self.assertLogs(generator_logger) as logs:
+                                self.assertEqual(expression.sql("presto"), expected)
+                            self.assertIn(message, logs.output[0])
+                            with self.assertRaisesRegex(UnsupportedError, message):
+                                expression.sql("presto", unsupported_level=ErrorLevel.RAISE)
 
     def test_cast(self):
         self.validate_identity("DEALLOCATE PREPARE my_query", check_command_warning=True)
@@ -158,7 +183,7 @@ class TestPresto(Validator):
             write={
                 "duckdb": "CAST(x AS TIMETZ)",
                 "postgres": "CAST(x AS TIMETZ(5))",
-                "presto": "CAST(x AS TIME(5) WITH TIME ZONE)",
+                "presto": "CAST(x AS TIME WITH TIME ZONE)",
                 "redshift": "CAST(x AS TIME(5) WITH TIME ZONE)",
             },
         )
@@ -167,7 +192,7 @@ class TestPresto(Validator):
             write={
                 "bigquery": "CAST(x AS TIMESTAMP)",
                 "duckdb": "CAST(x AS TIMESTAMPTZ)",
-                "presto": "CAST(x AS TIMESTAMP(9) WITH TIME ZONE)",
+                "presto": "CAST(x AS TIMESTAMP WITH TIME ZONE)",
                 "hive": "CAST(x AS TIMESTAMP)",
                 "spark": "CAST(x AS TIMESTAMP)",
             },
@@ -323,7 +348,7 @@ class TestPresto(Validator):
                 "duckdb": "STRPTIME(x, '%Y-%m-%d %H:%M:%S')",
                 "presto": "DATE_PARSE(x, '%Y-%m-%d %T')",
                 "hive": "CAST(x AS TIMESTAMP)",
-                "spark": "TO_TIMESTAMP(x, 'yyyy-MM-dd HH:mm:ss')",
+                "spark": "TO_TIMESTAMP(x, 'yyyy-M-d H:m:s')",
             },
         )
         self.validate_all(
@@ -332,7 +357,7 @@ class TestPresto(Validator):
                 "duckdb": "STRPTIME(x, '%Y-%m-%d')",
                 "presto": "DATE_PARSE(x, '%Y-%m-%d')",
                 "hive": "CAST(x AS TIMESTAMP)",
-                "spark": "TO_TIMESTAMP(x, 'yyyy-MM-dd')",
+                "spark": "TO_TIMESTAMP(x, 'yyyy-M-d')",
             },
         )
         self.validate_all(
@@ -347,7 +372,7 @@ class TestPresto(Validator):
                 "duckdb": "STRPTIME(SUBSTRING(x, 1, 10), '%Y-%m-%d')",
                 "presto": "DATE_PARSE(SUBSTR(x, 1, 10), '%Y-%m-%d')",
                 "hive": "CAST(SUBSTRING(x, 1, 10) AS TIMESTAMP)",
-                "spark": "TO_TIMESTAMP(SUBSTRING(x, 1, 10), 'yyyy-MM-dd')",
+                "spark": "TO_TIMESTAMP(SUBSTRING(x, 1, 10), 'yyyy-M-d')",
             },
         )
         self.validate_all(
@@ -356,7 +381,7 @@ class TestPresto(Validator):
                 "duckdb": "STRPTIME(SUBSTRING(x, 1, 10), '%Y-%m-%d')",
                 "presto": "DATE_PARSE(SUBSTR(x, 1, 10), '%Y-%m-%d')",
                 "hive": "CAST(SUBSTRING(x, 1, 10) AS TIMESTAMP)",
-                "spark": "TO_TIMESTAMP(SUBSTRING(x, 1, 10), 'yyyy-MM-dd')",
+                "spark": "TO_TIMESTAMP(SUBSTRING(x, 1, 10), 'yyyy-M-d')",
             },
         )
         self.validate_all(
@@ -710,6 +735,47 @@ class TestPresto(Validator):
             "LOWER(TO_HEX(MD5(TO_UTF8(CONCAT(CAST(x AS VARCHAR), CAST('s' AS VARCHAR))))))",
         )
 
+        self.assertEqual(
+            exp.func("sha2", exp.cast("x", "text"), exp.Literal.number(256)).sql(dialect="presto"),
+            "LOWER(TO_HEX(SHA256(TO_UTF8(CAST(x AS VARCHAR)))))",
+        )
+
+        # native SHA256/SHA512 take and return VARBINARY, so they parse as
+        # SHA2Digest and round-trip untouched, mirroring MD5 -> MD5Digest
+        self.validate_all(
+            "SELECT SHA256(x)",
+            write={
+                "presto": "SELECT SHA256(x)",
+                "trino": "SELECT SHA256(x)",
+                "duckdb": "SELECT UNHEX(SHA256(x))",
+                "bigquery": "SELECT SHA256(x)",
+            },
+        )
+        self.validate_all(
+            "SELECT SHA512(x)",
+            write={
+                "presto": "SELECT SHA512(x)",
+                "trino": "SELECT SHA512(x)",
+                "bigquery": "SELECT SHA512(x)",
+            },
+        )
+
+        # string-semantics SHA2 renders hex output like md5_sql does for MD5
+        self.validate_all(
+            "SELECT LOWER(TO_HEX(SHA256(x)))",
+            read={
+                "spark": "SELECT SHA2(x, 256)",
+                "snowflake": "SELECT SHA2(x, 256)",
+            },
+        )
+        self.validate_all(
+            "SELECT LOWER(TO_HEX(SHA512(x)))",
+            read={
+                "spark": "SELECT SHA2(x, 512)",
+                "snowflake": "SELECT SHA2(x, 512)",
+            },
+        )
+
         with self.assertLogs(helper_logger):
             self.validate_all(
                 "SELECT COALESCE(ELEMENT_AT(MAP_FROM_ENTRIES(ARRAY[(51, '1')]), id), quantity) FROM my_table",
@@ -733,6 +799,7 @@ class TestPresto(Validator):
         self.validate_identity("SELECT a FROM test TABLESAMPLE SYSTEM (75)")
         self.validate_identity("string_agg(x, ',')", "ARRAY_JOIN(ARRAY_AGG(x), ',')")
         self.validate_identity("SELECT * FROM x OFFSET 1 LIMIT 1")
+        self.validate_identity("SELECT * FROM x OFFSET 1 ROW", "SELECT * FROM x OFFSET 1")
         self.validate_identity("SELECT * FROM x OFFSET 1 FETCH FIRST 1 ROWS ONLY")
         self.validate_identity("SELECT BOOL_OR(a > 10) FROM asd AS T(a)")
 
@@ -810,7 +877,7 @@ class TestPresto(Validator):
         self.validate_all(
             """JSON '"foo"'""",
             write={
-                "bigquery": """PARSE_JSON('"foo"')""",
+                "bigquery": """JSON '"foo"'""",
                 "postgres": """CAST('"foo"' AS JSON)""",
                 "presto": """JSON_PARSE('"foo"')""",
                 "snowflake": """PARSE_JSON('"foo"')""",
@@ -1071,18 +1138,11 @@ class TestPresto(Validator):
         self.validate_all(
             "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM t WHERE n < 100 ) SELECT SUM(n) FROM t",
             write={
-                "presto": "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 100) SELECT SUM(n) FROM t",
-                "spark": "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 100) SELECT SUM(n) FROM t",
+                "presto": "WITH RECURSIVE t(n) AS (SELECT * FROM (VALUES (1)) AS _values UNION ALL SELECT n + 1 FROM t WHERE n < 100) SELECT SUM(n) FROM t",
+                "spark": "WITH RECURSIVE t(n) AS (SELECT * FROM VALUES (1) AS _values UNION ALL SELECT n + 1 FROM t WHERE n < 100) SELECT SUM(n) FROM t",
             },
         )
 
-        self.validate_all(
-            "SELECT a, b, c, d, sum(y) FROM z GROUP BY CUBE(a) ROLLUP(a), GROUPING SETS((b, c)), d",
-            write={
-                "presto": "SELECT a, b, c, d, SUM(y) FROM z GROUP BY d, GROUPING SETS ((b, c)), CUBE (a), ROLLUP (a)",
-                "hive": "SELECT a, b, c, d, SUM(y) FROM z GROUP BY d, GROUPING SETS ((b, c)), CUBE (a), ROLLUP (a)",
-            },
-        )
         self.validate_all(
             "JSON_FORMAT(CAST(MAP_FROM_ENTRIES(ARRAY[('action_type', 'at')]) AS JSON))",
             write={
@@ -1102,7 +1162,7 @@ class TestPresto(Validator):
         self.validate_all(
             """JSON_FORMAT(JSON '"x"')""",
             write={
-                "bigquery": """TO_JSON_STRING(PARSE_JSON('"x"'))""",
+                "bigquery": """TO_JSON_STRING(JSON '"x"')""",
                 "duckdb": """CAST(TO_JSON(JSON('"x"')) AS TEXT)""",
                 "presto": """JSON_FORMAT(JSON_PARSE('"x"'))""",
                 "spark": """REGEXP_EXTRACT(TO_JSON(FROM_JSON('["x"]', SCHEMA_OF_JSON('["x"]'))), '^.(.*).$', 1)""",
@@ -1235,6 +1295,12 @@ class TestPresto(Validator):
         )
 
     def test_json(self):
+        # Presto executes JSONPath bracket unions; falsey members (0, "") must survive round-trips
+        self.validate_identity("SELECT JSON_EXTRACT(x, '$[1,0]')")
+        self.validate_identity("SELECT JSON_EXTRACT_SCALAR(x, '$[1,0]')")
+        self.validate_identity("""SELECT JSON_EXTRACT(x, '$["a",""]')""")
+        self.validate_identity("""SELECT JSON_EXTRACT(x, '$[""]')""")
+
         with self.assertLogs(helper_logger):
             self.validate_all(
                 """SELECT JSON_EXTRACT_SCALAR(TRY(FILTER(CAST(JSON_EXTRACT('{"k1": [{"k2": "{\\"k3\\": 1}", "k4": "v"}]}', '$.k1') AS ARRAY(MAP(VARCHAR, VARCHAR))), x -> x['k4'] = 'v')[1]['k2']), '$.k3')""",

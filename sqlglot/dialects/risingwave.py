@@ -7,8 +7,12 @@ from sqlglot.tokens import TokenType
 
 
 class RisingWave(Postgres):
+    NORMALIZE_NOT_NULL = True
+
     REQUIRES_PARENTHESIZED_STRUCT_ACCESS = True
     SUPPORTS_STRUCT_STAR_EXPANSION = True
+
+    UNESCAPED_SEQUENCES = {"\\a": "a", "\\v": "v"}
 
     class Tokenizer(Postgres.Tokenizer):
         KEYWORDS = {
